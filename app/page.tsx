@@ -1,6 +1,6 @@
 ﻿"use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SponsorReportData } from "@/lib/youtube";
 
 const ACCENTS = [
@@ -16,6 +16,13 @@ const MILESTONE_PRESETS = [
   { label: "Day 30 Wrap-Up", value: "Day 30 Final Wrap-Up (30-Day Post-Launch)" },
   { label: "Live Snapshot", value: "Live Performance Snapshot" },
 ];
+
+function extractVideoIdClient(url: string): string | null {
+  const regex =
+    /(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/;
+  const match = url.match(regex);
+  return match ? match[1] : null;
+}
 
 function buildAutoTakeaway(report: SponsorReportData, brandName: string): string {
   const parts: string[] = [];
@@ -94,12 +101,14 @@ export default function Home() {
   const [followUpNote, setFollowUpNote] = useState("");
 
   // Report State
-  const [report, setReport] = useState<SponsorReportData | null>(null);
+  const [rawReport, setRawReport] = useState<SponsorReportData | null>(null);
   const [selectedCommentIds, setSelectedCommentIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
 
+  const lastFetchedIdRef = useRef<string | null>(null);
+  const reportPreviewRef = useRef<HTMLDivElement | null>(null);
   const accent = ACCENTS[accentIdx];
 
   function handleLogoUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -123,10 +132,16 @@ export default function Home() {
     url: string,
     brand: string,
     value: string,
-    target: string
+    target: string,
+    scrollAfter = false
   ) {
+    const videoId = extractVideoIdClient(url);
+    if (!videoId) return;
+
     setLoading(true);
     setError("");
+    lastFetchedIdRef.current = videoId;
+
     try {
       const res = await fetch("/api/report", {
         method: "POST",
@@ -134,26 +149,69 @@ export default function Home() {
         body: JSON.stringify({
           videoUrl: url,
           brandName: brand,
-          dealValue: Number(value),
-          guaranteedViews: Number(target),
+          dealValue: Number(value) || 0,
+          guaranteedViews: Number(target) || 0,
         }),
       });
 
       const data: SponsorReportData & { error?: string } = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to generate report");
 
-      setReport(data);
+      setRawReport(data);
       setSelectedCommentIds(data.notableComments.slice(0, 2).map((c) => c.id));
+
+      // Auto-suggest milestone label based on video age
+      const ageDays = Math.max(
+        0,
+        Math.floor(
+          (Date.now() - new Date(data.publishedAt).getTime()) /
+            (1000 * 60 * 60 * 24)
+        )
+      );
+      if (ageDays >= 21) {
+        setReportingPeriod("Day 30 Final Wrap-Up (30-Day Post-Launch)");
+      } else if (ageDays >= 4) {
+        setReportingPeriod("Day 7 Check-In (7-Day Post-Launch)");
+      } else {
+        setReportingPeriod("Live Performance Snapshot");
+      }
+
+      if (scrollAfter) {
+        setTimeout(() => {
+          reportPreviewRef.current?.scrollIntoView({ behavior: "smooth" });
+        }, 100);
+      }
     } catch (err) {
+      lastFetchedIdRef.current = null;
       setError(err instanceof Error ? err.message : "Unexpected error");
     } finally {
       setLoading(false);
     }
   }
 
+  // AUTO-FETCH as soon as a new valid YouTube URL is pasted or typed
+  useEffect(() => {
+    const videoId = extractVideoIdClient(videoUrl);
+    if (!videoId || videoId === lastFetchedIdRef.current) return;
+
+    const timer = setTimeout(() => {
+      runFetch(videoUrl, brandName, dealValue, guaranteedViews, false);
+    }, 450);
+
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoUrl]);
+
   async function handleGenerate(e: React.FormEvent) {
     e.preventDefault();
-    await runFetch(videoUrl, brandName, dealValue, guaranteedViews);
+    const currentId = extractVideoIdClient(videoUrl);
+
+    if (rawReport && currentId && rawReport.videoId === currentId) {
+      reportPreviewRef.current?.scrollIntoView({ behavior: "smooth" });
+      return;
+    }
+
+    await runFetch(videoUrl, brandName, dealValue, guaranteedViews, true);
   }
 
   async function handleDemo() {
@@ -162,7 +220,7 @@ export default function Home() {
     setBrandName("NordVPN");
     setDealValue("5000");
     setGuaranteedViews("100000");
-    await runFetch(demoUrl, "NordVPN", "5000", "100000");
+    await runFetch(demoUrl, "NordVPN", "5000", "100000", true);
   }
 
   function toggleComment(id: string) {
@@ -170,6 +228,24 @@ export default function Home() {
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
   }
+
+  // Recalculate CPM & Guarantee Progress live without extra API calls
+  const numDeal = Number(dealValue) || 0;
+  const numTarget = Number(guaranteedViews) || 0;
+
+  const report: SponsorReportData | null = rawReport
+    ? {
+        ...rawReport,
+        effectiveCpm:
+          rawReport.views > 0
+            ? Number(((numDeal / rawReport.views) * 1000).toFixed(2))
+            : 0,
+        guaranteeProgress:
+          numTarget > 0
+            ? Number(((rawReport.views / numTarget) * 100).toFixed(1))
+            : 0,
+      }
+    : null;
 
   function handleCopySummary() {
     if (!report) return;
@@ -180,7 +256,7 @@ Views: ${report.views.toLocaleString()}${
         : ""
     }
 Effective CPM: $${report.effectiveCpm} | Engagement: ${report.engagementRate}%
-View Guarantee: ${report.guaranteeProgress}% achieved (${Number(guaranteedViews).toLocaleString()} target)
+View Guarantee: ${report.guaranteeProgress}% achieved (${numTarget.toLocaleString()} target)
 Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
 
     navigator.clipboard.writeText(text);
@@ -266,8 +342,8 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
             Generate a client-ready sponsorship PDF in seconds.
           </h1>
           <p className="text-xs md:text-sm text-zinc-400">
-            Paste the YouTube link first, adjust any details below, and hit
-            Generate Report at the bottom.
+            Paste any YouTube link—live stats, channel baseline, and comments
+            auto-load instantly while you customize the details below.
           </p>
         </div>
 
@@ -285,21 +361,57 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
               <h2 className="text-sm font-semibold text-white">
                 Video Link & Deal Terms
               </h2>
-              <span className="text-[11px] text-zinc-500 ml-auto">Required</span>
+              <span className="text-[11px] text-emerald-400/90 ml-auto">
+                Auto-fetches on paste
+              </span>
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-zinc-300">
                 YouTube Video URL
               </label>
               <input
                 type="url"
-                placeholder="https://www.youtube.com/watch?v=..."
+                placeholder="Paste any YouTube link (https://www.youtube.com/watch?v=...)"
                 value={videoUrl}
                 onChange={(e) => setVideoUrl(e.target.value)}
                 className="w-full bg-[#09090B] border border-white/[0.12] focus:border-emerald-500/70 focus:ring-2 focus:ring-emerald-500/15 outline-none rounded-xl px-4 py-3 text-sm text-white placeholder:text-zinc-600 transition"
                 required
               />
+
+              {/* Live Auto-Fetch Status Indicator */}
+              {loading && (
+                <div className="flex items-center gap-2 text-xs text-emerald-400 pt-0.5">
+                  <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
+                  <span>Auto-fetching live views, baseline & comments...</span>
+                </div>
+              )}
+
+              {!loading && report && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 rounded-xl px-3.5 py-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-bold">✓ Loaded:</span>
+                    <span className="truncate font-medium text-white">
+                      {report.channelTitle}
+                    </span>
+                    <span className="text-emerald-300/80 whitespace-nowrap">
+                      • {report.views.toLocaleString()} views ({daysSincePublish}d
+                      live)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      reportPreviewRef.current?.scrollIntoView({
+                        behavior: "smooth",
+                      })
+                    }
+                    className="text-[11px] font-semibold underline hover:text-white cursor-pointer shrink-0"
+                  >
+                    Jump to PDF Preview ↓
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
@@ -360,7 +472,6 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
               </h2>
             </div>
 
-            {/* Report Milestone Quick Presets */}
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] text-zinc-400 mr-1">
                 Report Milestone:
@@ -685,23 +796,42 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
             </div>
           )}
 
-          {/* BOTTOM GENERATE BUTTON (BELOW ALL EDITING OPTIONS) */}
+          {/* BOTTOM ACTION BAR */}
           <div className="pt-2 border-t border-white/[0.08] flex flex-col sm:flex-row items-center justify-between gap-3">
             <p className="text-xs text-zinc-400">
-              Pulls live views, 10-video channel baseline, CPM, and top viewer
-              comments automatically.
+              {report
+                ? "Stats are live—all edits above update your PDF preview in real time."
+                : "Paste a YouTube link above to auto-load stats, or click Generate Report."}
             </p>
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full sm:w-auto px-8 py-3 bg-emerald-500 hover:bg-emerald-400 text-black font-semibold text-sm rounded-xl transition disabled:opacity-50 cursor-pointer shadow-lg shadow-emerald-500/20"
-            >
-              {loading ? "Pulling Live YouTube Stats..." : "Generate Report →"}
-            </button>
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              {report && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    runFetch(videoUrl, brandName, dealValue, guaranteedViews, true)
+                  }
+                  disabled={loading}
+                  className="flex-1 sm:flex-none px-4 py-3 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-zinc-200 font-medium text-xs rounded-xl transition cursor-pointer"
+                >
+                  Refresh Stats
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={loading}
+                className="flex-1 sm:flex-none px-8 py-3 bg-emerald-500 hover:bg-emerald-400 text-black font-semibold text-sm rounded-xl transition disabled:opacity-50 cursor-pointer shadow-lg shadow-emerald-500/20"
+              >
+                {loading
+                  ? "Pulling Live YouTube Stats..."
+                  : report
+                  ? "View Report Preview ↓"
+                  : "Generate Report →"}
+              </button>
+            </div>
           </div>
         </form>
 
-        {/* COMMENT PICKER (Appears right above preview once fetched) — Hidden in PDF */}
+        {/* COMMENT PICKER — Hidden in PDF */}
         {report && report.notableComments.length > 0 && (
           <section className="bg-[#111114] border border-white/[0.08] rounded-2xl p-5 space-y-3 print:hidden">
             <div className="flex items-center justify-between">
@@ -751,7 +881,7 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
 
         {/* WYSIWYG DOCUMENT ACTION BAR & EXECUTIVE SHEET */}
         {report && (
-          <div className="space-y-3 print:space-y-0">
+          <div ref={reportPreviewRef} className="space-y-3 print:space-y-0 scroll-mt-20">
             {/* Action Bar — Hidden in PDF */}
             <div className="flex flex-wrap items-center justify-between gap-3 px-1 print:hidden">
               <div className="flex items-center gap-2 text-xs text-zinc-400">
@@ -997,7 +1127,7 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
                         ${report.effectiveCpm}
                       </p>
                       <p className="text-[10px] text-zinc-500">
-                        Deal: ${Number(dealValue).toLocaleString()}
+                        Deal: ${numDeal.toLocaleString()}
                       </p>
                     </div>
 
@@ -1025,7 +1155,7 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
                         {report.guaranteeProgress}%
                       </p>
                       <p className="text-[10px] text-zinc-500">
-                        Target: {Number(guaranteedViews).toLocaleString()}
+                        Target: {numTarget.toLocaleString()}
                       </p>
                     </div>
                   </div>
@@ -1041,7 +1171,7 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
                         style={{ color: accent.text }}
                       >
                         {report.views.toLocaleString()} /{" "}
-                        {Number(guaranteedViews).toLocaleString()} views (
+                        {numTarget.toLocaleString()} views (
                         {report.guaranteeProgress}%)
                       </span>
                     </div>
@@ -1171,7 +1301,7 @@ Video: ${report.videoUrl}${invoiceUrl ? `\nInvoice: ${invoiceUrl}` : ""}`;
                     {invoiceUrl ? (
                       <>
                         <p className="font-bold text-zinc-950">
-                          Invoice Ready: ${Number(dealValue).toLocaleString()} USD
+                          Invoice Ready: ${numDeal.toLocaleString()} USD
                         </p>
                         <p className="text-[10px] text-zinc-500">{invoiceUrl}</p>
                       </>
